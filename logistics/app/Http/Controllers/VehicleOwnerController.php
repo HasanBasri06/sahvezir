@@ -313,6 +313,9 @@ class VehicleOwnerController extends Controller
         $validator = Validator::make($request->all(), [
             'lat' => 'required|numeric|between:-90,90',
             'lng' => 'required|numeric|between:-180,180',
+            // Opsiyonel anlık hız: km/s (speed) veya m/s (speed_mps — Expo Location coords.speed)
+            'speed' => 'nullable|numeric|between:0,300',
+            'speed_mps' => 'nullable|numeric|between:0,90',
         ]);
         if ($validator->fails()) {
             return $this->error([], 'Doğrulama hatası', $validator->errors()->toArray(), 422);
@@ -320,6 +323,9 @@ class VehicleOwnerController extends Controller
 
         $lat = (float) $request->input('lat');
         $lng = (float) $request->input('lng');
+        $sentSpeed = $request->filled('speed')
+            ? (float) $request->input('speed')
+            : ($request->filled('speed_mps') ? (float) $request->input('speed_mps') * 3.6 : null);
 
         $me = $request->user();
         $orders = ShipmentOrder::with('shipment')
@@ -346,6 +352,7 @@ class VehicleOwnerController extends Controller
             $order->forceFill([
                 'last_lat' => $lat,
                 'last_lng' => $lng,
+                'last_speed' => $sentSpeed !== null ? round($sentSpeed, 1) : $this->derivedSpeed($order, $lat, $lng),
                 'progress' => $progress,
                 'current_city' => $city,
                 'progress_updated_at' => now(),
@@ -447,7 +454,7 @@ class VehicleOwnerController extends Controller
      * ilan mesafelerinden), yoldaki / bekleyen iş. İşin aracı aktif iş ekranı ile aynı kuralla bulunur.
      * Mesafesi kaydedilmemiş eski ilanlar km toplamına girmez (`km_missing_jobs` ile sayılır).
      */
-    public function vehicleStats(Request $request)
+    public function vehicleStats(Request $request, RouteCitiesService $routeCities)
     {
         $user = $request->user();
         if ((string) $user->type !== 'vehicle_owner') {
@@ -468,6 +475,36 @@ class VehicleOwnerController extends Controller
             ->where('buyer_user', $user->id)
             ->whereHas('shipment', fn ($q) => $q->whereIn('status', ['accepted', 'done']))
             ->get();
+
+        // Araç başına yoldaki (başlamış) iş: Genel Bakış'taki "Şu anki rota" haritası ve hız göstergesi
+        $activeByCar = [];
+        foreach ($orders as $order) {
+            $s = $order->shipment;
+            if (! $s || (string) $s->status !== 'accepted' || ! $order->started_at) {
+                continue;
+            }
+            $carId = $this->jobUserCarId($order, $s->requests->first()) ?? 0;
+            if (isset($activeByCar[$carId])) {
+                continue;
+            }
+            $activeByCar[$carId] = [
+                'shipment_id' => (int) $s->id,
+                'slug' => $s->slug,
+                'from' => implode(' / ', array_filter([$s->f_where_city, $s->f_where_district])),
+                'to' => implode(' / ', array_filter([$s->t_where_city, $s->t_where_district])),
+                'from_point' => $this->exactPoint($s->f_where_location) ?? $routeCities->cityPoint($s->f_where_city),
+                'to_point' => $this->exactPoint($s->t_where_location) ?? $routeCities->cityPoint($s->t_where_city),
+                'live_point' => $order->last_lat !== null && $order->last_lng !== null
+                    ? ['lat' => (float) $order->last_lat, 'lng' => (float) $order->last_lng]
+                    : null,
+                'progress' => $order->progress !== null ? (float) $order->progress : null,
+                'current_city' => $order->current_city,
+                'speed' => $order->last_speed !== null ? (float) $order->last_speed : null,
+                'speed_at' => $order->progress_updated_at?->toIso8601String(),
+                'started_at' => $order->started_at?->toIso8601String(),
+                'distance_km' => $s->distance_km !== null ? (float) $s->distance_km : null,
+            ];
+        }
 
         $blank = fn () => ['completed_jobs' => 0, 'total_km' => 0.0, 'active_jobs' => 0, 'pending_jobs' => 0, 'km_missing_jobs' => 0];
         $byCar = [];
@@ -496,7 +533,7 @@ class VehicleOwnerController extends Controller
             unset($bucket);
         }
 
-        $vehicles = $cars->map(function (UserCar $uc) use ($request, $byCar, $blank) {
+        $vehicles = $cars->map(function (UserCar $uc) use ($request, $byCar, $blank, $activeByCar) {
             $detailImage = $uc->carDetail?->image ?: $uc->car?->image;
 
             return [
@@ -508,6 +545,7 @@ class VehicleOwnerController extends Controller
                 'image' => CatalogAssetUrl::vehicle($request, $detailImage),
                 'opened_image' => CatalogAssetUrl::openedVehicle($request, $detailImage),
                 'stats' => array_merge($blank(), $byCar[(int) $uc->id] ?? []),
+                'active_job' => $activeByCar[(int) $uc->id] ?? null,
             ];
         })->values();
 
@@ -784,6 +822,7 @@ class VehicleOwnerController extends Controller
 
         $shipment->update(['status' => 'done']);
         $order->forceFill(['delivered_at' => now()])->save();
+        $this->broadcastJobProgress($order);
 
         foreach ($savedPaths as $i => $path) {
             ShipmentAttachment::create([
@@ -861,6 +900,7 @@ class VehicleOwnerController extends Controller
         }
 
         $shipment->update(['status' => 'canceled']);
+        $this->broadcastJobProgress($order);
 
         // Yük sahibinin ilan iptalindeki gibi neden kayda geçer
         Log::info('Sürüş iptal edildi (araç sahibi)', [
@@ -873,6 +913,39 @@ class VehicleOwnerController extends Controller
             'shipment_id' => $shipment->id,
             'status' => $shipment->status,
         ], 'Sürüş iptal edildi.');
+    }
+
+    /** Teslim / iptal: yük sahibinin haritası aracı anında kaldırsın */
+    /**
+     * Mobil hız göndermediyse: önceki konum ve zamandan ortalama hız (km/s).
+     * Önceki konum 5 dakikadan eskiyse ya da yoksa null.
+     */
+    private function derivedSpeed(ShipmentOrder $order, float $lat, float $lng): ?float
+    {
+        $prevAt = $order->progress_updated_at;
+        if ($order->last_lat === null || $order->last_lng === null || ! $prevAt) {
+            return null;
+        }
+        $seconds = max(0, now()->getTimestamp() - $prevAt->getTimestamp());
+        if ($seconds < 2 || $seconds > 300) {
+            return null;
+        }
+        $toRad = fn (float $d) => $d * M_PI / 180;
+        $dLat = $toRad($lat - (float) $order->last_lat);
+        $dLng = $toRad($lng - (float) $order->last_lng);
+        $a = sin($dLat / 2) ** 2 + cos($toRad((float) $order->last_lat)) * cos($toRad($lat)) * sin($dLng / 2) ** 2;
+        $km = 6371 * 2 * atan2(sqrt($a), sqrt(1 - $a));
+
+        return round(min(300, $km / ($seconds / 3600)), 1);
+    }
+
+    private function broadcastJobProgress(ShipmentOrder $order): void
+    {
+        try {
+            broadcast(new JobProgressUpdated($order->load('shipment')));
+        } catch (\Throwable $e) {
+            Log::warning('broadcast.job_progress.failed', ['shipment_id' => $order->shipment_id, 'error' => $e->getMessage()]);
+        }
     }
 
     /** Kaydedilmiş tam konumdan yalnızca navigasyon için gerekenler: { lat, lng, label } */

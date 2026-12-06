@@ -15,7 +15,9 @@ class RequestSent implements ShouldBroadcastNow
     use Dispatchable, InteractsWithSockets, SerializesModels;
 
     public function __construct(
-        public Requests $request
+        public Requests $request,
+        /** Mevcut teklif güncellendi (yük sahibinin bildiriminde "güncellendi" yazar) */
+        public bool $isUpdate = false
     ) {}
 
     public function broadcastOn(): array
@@ -48,7 +50,7 @@ class RequestSent implements ShouldBroadcastNow
 
     public function broadcastWith(): array
     {
-        $req = $this->request->loadMissing(['car', 'shipment']);
+        $req = $this->request->loadMissing(['car', 'shipment', 'user']);
         $shipment = $req->shipment;
         $priceRaw = $req->getRawOriginal('price') ?? $req->price;
         $priceFormatted = is_numeric($priceRaw) ? number_format((float) $priceRaw, 2, ',', '.') . ' ₺' : (string) $req->price;
@@ -66,6 +68,11 @@ class RequestSent implements ShouldBroadcastNow
             'created_at' => self::toIso8601($req->getRawOriginal('created_at')),
             'created_at_raw' => $req->getRawOriginal('created_at'),
             'status' => $req->status ?? 'pending',
+            // Yük sahibinin bildirimi: "İstanbul → Antalya ilanınız için teklif geldi / güncellendi"
+            'is_update' => $this->isUpdate,
+            'from_city' => $shipment?->f_where_city,
+            'to_city' => $shipment?->t_where_city,
+            'bidder_name' => trim((string) ($req->user?->full_name ?? '')) ?: null,
         ];
     }
 }

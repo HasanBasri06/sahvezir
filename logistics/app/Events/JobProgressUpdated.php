@@ -39,9 +39,15 @@ class JobProgressUpdated implements ShouldBroadcastNow
             'slug' => (string) ($this->order->shipment?->slug ?? ''),
             'progress' => $this->order->progress !== null ? (float) $this->order->progress : null,
             'current_city' => $this->order->current_city,
+            // Yük sahibinin Genel Bakış haritası: yola çıktı mı, iş bitti / iptal mi
+            'started_at' => $this->order->started_at?->toIso8601String(),
+            'status' => (string) ($this->order->shipment?->status ?? ''),
             // Aracın son konumu (İşlerin Durumu haritası)
             'lat' => $this->order->last_lat !== null ? (float) $this->order->last_lat : null,
             'lng' => $this->order->last_lng !== null ? (float) $this->order->last_lng : null,
+            // Anlık hız (km/s) — araç sahibinin Genel Bakış hız göstergesi
+            'speed' => $this->order->last_speed !== null ? (float) $this->order->last_speed : null,
+            'speed_at' => $this->order->progress_updated_at?->toIso8601String(),
         ];
     }
 }

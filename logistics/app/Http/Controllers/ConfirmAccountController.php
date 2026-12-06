@@ -45,6 +45,8 @@ class ConfirmAccountController extends Controller
             'src' => ! empty($user->src_doc),
             'psychotechnical' => ! empty($user->psikoteknik_doc),
             'license' => ! empty($user->driving_licance_doc),
+            // Yük sahibi: e-vergi levhası
+            'taxPlate' => ! empty($user->tax_plate_doc),
             // Yük sahibi için SRC/psikoteknik/ehliyet yerine minimum 3 ilan yayınlama şartı.
             'listings' => $listingsDone,
             'verified' => (bool) $user->verified,
@@ -52,7 +54,7 @@ class ConfirmAccountController extends Controller
 
         // Yük sahiplerinden SRC, psikoteknik ve ehliyet istenmez; yerine 3 ilan şartı gelir.
         $progressKeys = $isCargoOwner
-            ? ['email', 'profilePhoto', 'identity', 'listings', 'verified']
+            ? ['email', 'profilePhoto', 'identity', 'taxPlate', 'listings', 'verified']
             : ['email', 'profilePhoto', 'identity', 'src', 'psychotechnical', 'license', 'verified'];
 
         $completed = count(array_filter(array_intersect_key($verification, array_flip($progressKeys))));
@@ -190,7 +192,7 @@ class ConfirmAccountController extends Controller
     public function uploadDocument(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'type' => 'required|string|in:profile_image,id_image,src_doc,psikoteknik_doc,driving_licance_doc',
+            'type' => 'required|string|in:profile_image,id_image,src_doc,psikoteknik_doc,driving_licance_doc,tax_plate_doc',
             'file' => 'required|file|max:5120', // 5MB
         ], [
             'type.required' => 'Belge türü gerekli.',
@@ -235,6 +237,7 @@ class ConfirmAccountController extends Controller
             'src_doc' => 'src_doc',
             'psikoteknik_doc' => 'psikoteknik_doc',
             'driving_licance_doc' => 'driving_licance_doc',
+            'tax_plate_doc' => 'tax_plate_doc',
             default => null,
         };
 
@@ -276,6 +279,7 @@ class ConfirmAccountController extends Controller
                 'src' => ! empty($user->fresh()->src_doc),
                 'psychotechnical' => ! empty($user->fresh()->psikoteknik_doc),
                 'license' => ! empty($user->fresh()->driving_licance_doc),
+                'taxPlate' => ! empty($user->fresh()->tax_plate_doc),
             ],
         ], 'Belge yüklendi.');
     }
@@ -297,6 +301,7 @@ class ConfirmAccountController extends Controller
             $stepsComplete = $user->email_verify
                 && ! empty($user->profile_image)
                 && ! empty($user->id_image)
+                && ! empty($user->tax_plate_doc)
                 && $listingsCount >= 3;
         } else {
             $stepsComplete = $user->email_verify

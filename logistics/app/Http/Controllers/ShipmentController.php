@@ -478,6 +478,8 @@ class ShipmentController extends Controller
                 'driver' => $driver ? [
                     'name' => trim((string) $driver->full_name) ?: 'Taşıyıcı',
                     'image' => PublicStorageUrl::absoluteForRequest($request, $driver->profile_image),
+                    // Yük sahibi işini alan araç sahibine haritadaki detaydan ulaşabilsin
+                    'phone' => $driver->phone ? (string) $driver->phone : null,
                 ] : null,
             ];
         })->values()->all();
@@ -1156,6 +1158,7 @@ class ShipmentController extends Controller
             $postType = $s->postType?->value ?? null;
             $vehicle = $s->car?->name ?? null;
             return [
+                'id' => (int) $s->id,
                 'slug' => $s->slug,
                 'from' => $from ?: '—',
                 'to' => $to ?: '—',
@@ -1315,7 +1318,7 @@ class ShipmentController extends Controller
             $this->sendOfferMails($shipment, $existingRequest);
             $this->sendOfferPushToCargoOwner($shipment, $existingRequest, true);
 
-            broadcast(new RequestSent($existingRequest->fresh()))->toOthers();
+            broadcast(new RequestSent($existingRequest->fresh(), true))->toOthers();
             $this->createOfferRequestMessage($shipment, $user, $existingRequest->fresh(['car']), true);
 
             return $this->success(['request' => $existingRequest], 'Teklif güncellendi.', 200);

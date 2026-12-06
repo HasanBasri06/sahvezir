@@ -44,6 +44,7 @@ class User extends Authenticatable
         'driving_licance_doc',
         'psikoteknik_doc',
         'src_doc',
+        'tax_plate_doc',
         'id_image',
         'profile_image',
         'payment_confirm',

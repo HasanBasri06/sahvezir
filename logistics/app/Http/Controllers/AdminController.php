@@ -286,6 +286,7 @@ class AdminController extends Controller
                 'profile_image',
                 'id_image',
                 'src_doc',
+                'tax_plate_doc',
             ])
             ->orderByDesc('id');
 
@@ -315,6 +316,7 @@ class AdminController extends Controller
             'profile_image' => PublicStorageUrl::absoluteForRequest($request, $user->profile_image),
             'id_image' => PublicStorageUrl::absoluteForRequest($request, $user->id_image),
             'src_doc' => PublicStorageUrl::absoluteForRequest($request, $user->src_doc),
+            'tax_plate_doc' => PublicStorageUrl::absoluteForRequest($request, $user->tax_plate_doc),
         ])->values();
 
         return $this->success([
