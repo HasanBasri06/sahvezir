@@ -39,6 +39,15 @@ class AuthController extends Controller
     /** Doğrulama kodunu SMS (OTP API) ile gönderir; kayıtlı e-posta varsa aynı kodu e-posta ile de iletir. */
     private function sendOtpToUser(User $user, string $code, string $purpose = 'verification'): void
     {
+        // Giriş / kayıt / yeniden gönder / numara değişikliği: kod log'a da yazılır (SMS ulaşmazsa test için)
+        Log::info("Doğrulama kodu gönderiliyor. Numara: {$user->phone} | Kod: {$code}", [
+            'user_id' => $user->id,
+            'phone' => $user->phone,
+            'email' => $user->email,
+            'code' => $code,
+            'purpose' => $purpose,
+        ]);
+
         if ($user->phone) {
             try {
                 $this->smsService->sendVerificationCode((string) $user->phone, $code, $purpose);

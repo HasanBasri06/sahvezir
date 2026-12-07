@@ -583,6 +583,13 @@ class ShipmentController extends Controller
             ->when($request->t_where_district && $request->t_where_district !== 'Her yer', fn ($q) => $q->where('t_where_district', $request->t_where_district))
             ->when($request->filters, function ($query) use ($request) {
                 $filters = $request->filters ?? [];
+                // Mobil ana sayfa "Fast İlanlar" bölümü: bugün kalkan ve kalkışı henüz geçmemiş Fast ilanlar (en yakın önce)
+                if (! empty($filters['fast']) && in_array((string) $filters['fast'], ['1', 'true'], true)) {
+                    $query->where('is_fast', 1)
+                        ->whereDate('departure_date', now()->toDateString())
+                        ->whereTime('departure_time', '>=', now()->subMinutes(5)->format('H:i:s'))
+                        ->orderBy('departure_time', 'asc');
+                }
                 if (isset($filters['order']) && $filters['order'] === 'earliest') {
                     $query->orderBy('departure_time', 'asc');
                 }
