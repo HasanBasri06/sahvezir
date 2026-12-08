@@ -29,6 +29,8 @@ class User extends Authenticatable
         'email',
         'google_id',
         'password',
+        // Şoför hesabı: ilk girişte şifre oluşturduğu an (null = henüz oluşturmadı)
+        'password_set_at',
         'phone',
         'phone_verify',
         'type',
@@ -94,6 +96,7 @@ class User extends Authenticatable
             'phone_verify' => 'boolean',
             'password' => 'hashed',
             'panel_tour_completed_at' => 'datetime',
+            'password_set_at' => 'datetime',
         ];
     }
 

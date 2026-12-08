@@ -113,7 +113,8 @@ class AuthController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'phone' => 'required|string',
-            'password' => 'required|string|min:6',
+            // Şoför ilk girişte şifresi olmadan gelebilir (telefon doğrulaması + şifre oluşturma)
+            'password' => 'nullable|string',
             'expo_push_token' => 'nullable|string|max:255',
             'platform' => 'nullable|string|in:ios,android',
         ]);
@@ -124,6 +125,27 @@ class AuthController extends Controller
 
         $user = $this->findUserByLoginPhone((string) $request->phone);
 
+        // Şifresini henüz oluşturmamış şoför: telefona kod gönderilir, uygulama şifre oluşturma ekranına geçer
+        if ($user && $this->driverNeedsPasswordSetup($user)) {
+            if ($user->isInactiveAccount()) {
+                return $this->loginInactiveAccountError();
+            }
+            $this->sendDriverSetupOtp($user);
+
+            return $this->error([
+                'driver_password_setup' => true,
+                'phone' => $user->phone,
+                'masked_phone' => $this->maskPhone($user->phone),
+            ], 'Şoför hesabınız için ilk giriş: telefonunuza gönderilen kodla şifrenizi oluşturun.', [], 403);
+        }
+
+        $password = (string) $request->input('password', '');
+        if (mb_strlen($password) < 6) {
+            return $this->error([], $password === '' ? 'Şifre zorunludur.' : 'Şifre en az 6 karakter olmalıdır.', [
+                'password' => [$password === '' ? 'Şifre zorunludur.' : 'Şifre en az 6 karakter olmalıdır.'],
+            ], 422);
+        }
+
         if (! $user) {
             return $this->error([], 'Bu bilgilere sahip bir kullanıcı bulunamadı.', [], 401);
         }
@@ -131,6 +153,74 @@ class AuthController extends Controller
         if (! Hash::check($request->password, $user->password)) {
             return $this->error([], 'Telefon numarası veya şifre hatalı', [], 401);
         }
+
+        return $this->completeLogin($request, $user);
+    }
+
+    private function driverNeedsPasswordSetup(User $user): bool
+    {
+        return (string) $user->type === 'driver' && ! $user->password_set_at;
+    }
+
+    private function sendDriverSetupOtp(User $user): void
+    {
+        $code = (string) random_int(100000, 999999);
+        $user->forceFill(['code' => $code])->save();
+        $this->sendOtpToUser($user, $code, 'driver_setup');
+    }
+
+    /** Şoför ilk girişi: kodu (yeniden) gönderir. Şoför olmayan / şifresi olan hesaplarda aynı yanıt (numara sızdırılmaz). */
+    public function sendDriverSetupCode(Request $request)
+    {
+        $validator = Validator::make($request->all(), ['phone' => 'required|string']);
+        if ($validator->fails()) {
+            return $this->error([], 'Telefon numarası zorunludur.', $validator->errors()->toArray(), 422);
+        }
+
+        $user = $this->findUserByLoginPhone((string) $request->phone);
+        if ($user && $this->driverNeedsPasswordSetup($user) && ! $user->isInactiveAccount()) {
+            $this->sendDriverSetupOtp($user);
+        }
+
+        return $this->success([
+            'masked_phone' => $user ? $this->maskPhone($user->phone) : null,
+        ], 'Doğrulama kodu telefonunuza gönderildi.');
+    }
+
+    /**
+     * Şoför ilk girişi: SMS kodu + yeni şifre. Şifre kaydedilir (password_set_at) ve oturum açılır;
+     * sonraki girişlerde telefon + bu şifre kullanılır.
+     */
+    public function completeDriverSetup(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'phone' => 'required|string',
+            'code' => 'required|string',
+            'password' => 'required|string|min:6|confirmed',
+            'expo_push_token' => 'nullable|string|max:255',
+            'platform' => 'nullable|string|in:ios,android',
+        ], [
+            'code.required' => 'Doğrulama kodu zorunludur.',
+            'password.required' => 'Şifre zorunludur.',
+            'password.min' => 'Şifre en az 6 karakter olmalıdır.',
+            'password.confirmed' => 'Şifre tekrarı eşleşmiyor.',
+        ]);
+        if ($validator->fails()) {
+            return $this->error([], $validator->errors()->first(), $validator->errors()->toArray(), 422);
+        }
+
+        $user = $this->findUserByLoginPhone((string) $request->phone);
+        $inputCode = preg_replace('/\D+/', '', (string) $request->code);
+        if (! $user || ! $this->driverNeedsPasswordSetup($user) || $user->code === null || $user->code === ''
+            || strlen($inputCode) !== 6 || ! hash_equals((string) $user->code, $inputCode)) {
+            return $this->error([], 'Doğrulama kodu hatalı veya süresi dolmuş.', ['code' => ['Doğrulama kodu hatalı veya süresi dolmuş.']], 422);
+        }
+
+        $user->forceFill([
+            'password' => (string) $request->password,
+            'password_set_at' => now(),
+            'code' => null,
+        ])->save();
 
         return $this->completeLogin($request, $user);
     }
@@ -652,7 +742,8 @@ class AuthController extends Controller
     }
 
     /** Çoklu Araç Yönetim modunda araç başı ücret (TL) */
-    public const MULTI_VEHICLE_PRICE = 299;
+    /** Ek araç başı aylık ücret (KDV dahil) — tek kaynak: SubscriptionService::VEHICLE_PRICE */
+    public const MULTI_VEHICLE_PRICE = \App\Services\SubscriptionService::VEHICLE_PRICE;
 
     /**
      * Paketin kapsadığı araç sayısına kadar serbest (Bireysel 1, İşletme paketlerinde paket sınırı);
@@ -685,7 +776,8 @@ class AuthController extends Controller
 
         return $this->success([
             'is_multi_cargo_owner' => 'yes',
-            'price_per_vehicle' => self::MULTI_VEHICLE_PRICE,
+            // Ek araç ücreti kapalıysa 0
+            'price_per_vehicle' => \App\Services\SubscriptionService::vehicleBillingEnabled() ? self::MULTI_VEHICLE_PRICE : 0,
         ], 'Çoklu Araç Yönetim modu açıldı.');
     }
 
@@ -727,7 +819,7 @@ class AuthController extends Controller
         // Tek araçlı üyelik: ikinci araç için Çoklu Araç Yönetim moduna geçilmeli
         if (! self::canAddAnotherCar($user)) {
             return $this->error(
-                ['code' => 'multi_vehicle_required', 'price_per_vehicle' => self::MULTI_VEHICLE_PRICE],
+                ['code' => 'multi_vehicle_required', 'price_per_vehicle' => \App\Services\SubscriptionService::vehicleBillingEnabled() ? self::MULTI_VEHICLE_PRICE : 0],
                 'Birden fazla araç eklemek için Çoklu Araç Yönetim moduna geçmelisiniz.',
                 [],
                 403
@@ -756,7 +848,7 @@ class AuthController extends Controller
         return $this->success([
             'user_car_id' => (int) $car->id,
             'payment_required' => $paymentRequired,
-            'amount' => $paymentRequired ? \App\Services\SubscriptionService::withVat(\App\Services\SubscriptionService::VEHICLE_PRICE) : null,
+            'amount' => $paymentRequired ? \App\Services\SubscriptionService::vatBreakdown(\App\Services\SubscriptionService::VEHICLE_PRICE) : null,
         ], 'Araç eklendi.', 201);
     }
 

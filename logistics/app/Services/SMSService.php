@@ -63,6 +63,7 @@ class SMSService
     public function sendVerificationCode(string $phone, string $code, string $purpose = 'verification'): ?string
     {
         $message = match ($purpose) {
+            'driver_setup' => "Tasibul sofor girisi dogrulama kodunuz: {$code}. Bu kodla sifrenizi olusturun, kimseyle paylasmayin.",
             'password', 'forgot_password', 'otp' => "Tasibul sifre degistirme kodunuz: {$code}. Bu kodu kimseyle paylasmayin.",
             default => "Tasibul dogrulama kodunuz: {$code}. Bu kodu kimseyle paylasmayin.",
         };

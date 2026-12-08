@@ -82,6 +82,9 @@ Route::controller(AuthController::class)
         Route::post('/google/register', 'googleRegister')->middleware('throttle:10,1');
         Route::post('/register', 'register');
         Route::post('/verify-otp', 'verifyOtp');
+        // Şoför ilk girişi: telefona kod → kod + yeni şifre → oturum
+        Route::post('/driver/setup-code', 'sendDriverSetupCode')->middleware('throttle:5,1');
+        Route::post('/driver/setup', 'completeDriverSetup')->middleware('throttle:10,1');
         Route::post('/resend-otp', 'resendOtp');
         Route::post('/change-phone-pending', 'changePhonePending');
         Route::post('/forgot-password/send-code', 'sendForgotPasswordCode');
@@ -199,6 +202,12 @@ Route::controller(VehicleOwnerController::class)
         Route::post('/orders/{shipmentId}/vehicle', 'selectVehicle');
         Route::post('/orders/{shipmentId}/start', 'startJob');
         Route::post('/orders/{shipmentId}/delegate', 'delegateJob');
+        // Genel Bakış > Şoför: araca şoför ata / kaldır / geçmiş
+        Route::post('/cars/{userCarId}/driver', 'assignDriver')->whereNumber('userCarId')->middleware('throttle:20,1');
+        Route::delete('/cars/{userCarId}/driver', 'releaseDriver')->whereNumber('userCarId');
+        Route::get('/cars/{userCarId}/drivers', 'driverHistory')->whereNumber('userCarId');
+        // Şoför uygulaması > Hesabım
+        Route::get('/driver/me', 'driverMe');
         Route::get('/fleet-jobs', 'fleetJobs');
         // Genel Bakış: araçlar + araç başına tamamlanan iş, toplam km
         Route::get('/stats', 'vehicleStats');

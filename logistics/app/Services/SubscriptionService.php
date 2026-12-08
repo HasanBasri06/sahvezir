@@ -25,8 +25,8 @@ class SubscriptionService
 {
     public const TZ = 'Europe/Istanbul';
 
-    /** Ek araç başı aylık ücret (KDV hariç) */
-    public const VEHICLE_PRICE = 299;
+    /** Ek araç başı aylık ücret (KDV dahil) */
+    public const VEHICLE_PRICE = 350;
 
     public const VAT_RATE = 20;
 
@@ -36,11 +36,15 @@ class SubscriptionService
     /** Başarısız yenileme en fazla bu kadar denenir (günde bir) */
     public const MAX_RENEW_ATTEMPTS = 3;
 
-    public static function withVat(float $amount): array
+    /**
+     * Fiyatlar KDV dahildir: KDV dahil tutarı net + KDV olarak ayırır (çekilen tutar = total = verilen tutar).
+     */
+    public static function vatBreakdown(float $gross): array
     {
-        $vat = round($amount * self::VAT_RATE / 100, 2);
+        $total = round($gross, 2);
+        $net = round($total / (1 + self::VAT_RATE / 100), 2);
 
-        return ['net' => round($amount, 2), 'vat' => $vat, 'total' => round($amount + $vat, 2)];
+        return ['net' => $net, 'vat' => round($total - $net, 2), 'total' => $total];
     }
 
     /** Kullanıcının aktif paketi (yoksa null) */
@@ -91,6 +95,11 @@ class SubscriptionService
      */
     public function billableCars(User $user)
     {
+        // Ek araç ücreti kapalıysa hiçbir araç ücretli değil (araç ekleme / ödeme / yenileme hepsi buna bakar)
+        if (! self::vehicleBillingEnabled()) {
+            return collect();
+        }
+
         return UserCar::where('user_id', $user->id)
             ->where('status', 'active')
             ->orderBy('created_at')
@@ -98,6 +107,12 @@ class SubscriptionService
             ->get()
             ->slice($this->includedVehicles($user))
             ->values();
+    }
+
+    /** Ek araç başı aylık ücret açık mı (config/pricing.php → vehicle_billing) */
+    public static function vehicleBillingEnabled(): bool
+    {
+        return (bool) config('pricing.vehicle_billing', false);
     }
 
     public function isBillableCar(User $user, int $userCarId): bool
@@ -172,7 +187,7 @@ class SubscriptionService
                 ->update(['status' => UserSubscription::STATUS_INACTIVE]);
 
             $plate = UserCar::whereKey($userCarId)->value('plate');
-            $amounts = self::withVat(self::VEHICLE_PRICE);
+            $amounts = self::vatBreakdown(self::VEHICLE_PRICE);
 
             $sub = UserSubscription::create([
                 'user_id' => $user->id,

@@ -5,13 +5,16 @@
  *
  * - individual (Bireysel): araç sahibi ve yük sahibi; 1 aracı kapsar.
  * - small / medium / large (İşletme): yalnızca araç sahibi; `vehicle_limit` kadar aracı kapsar,
- *   sınırı aşan her araç `extra_vehicle_price` (KDV hariç) / ay.
+ *   sınırı aşan her araç `extra_vehicle_price` / ay.
+ * - Tüm fiyatlar KDV dahildir (KDV tutarın içinden ayrılır).
  * - `prices`: süre (ay) => toplam fiyat (TL).
  *
  * NOT: İşletme paketlerinin fiyat ve araç sınırları şimdilik yer tutucudur.
  */
 return [
-    'extra_vehicle_price' => 299,
+    // Ek araç ücreti şimdilik kapalı: araç eklemek ücretsiz (açılırsa paketin kapsadığı sayıyı aşan her araç aylık ücretli)
+    'vehicle_billing' => (bool) env('PRICING_VEHICLE_BILLING', false),
+    'extra_vehicle_price' => 350,
     'vat_rate' => 20,
 
     'packages' => [

@@ -12,6 +12,8 @@ use App\Models\UserCar;
 use App\Services\DriveFinishPushService;
 use App\Services\JobStartService;
 use App\Services\RouteCitiesService;
+use App\Services\VehicleDriverService;
+use App\Models\VehicleDriver;
 use App\Support\CatalogAssetUrl;
 use App\Support\PublicStorageUrl;
 use App\Traits\ResponseTrait;
@@ -506,6 +508,28 @@ class VehicleOwnerController extends Controller
             ];
         }
 
+        // Araç başına başlamamış ilk iş (şoför atama onayında "XXX -> YYY" metni)
+        $pendingByCar = [];
+        foreach ($orders->sortBy(fn ($o) => $o->shipment?->departure_date?->timestamp ?? PHP_INT_MAX) as $order) {
+            $s = $order->shipment;
+            if (! $s || (string) $s->status !== 'accepted' || $order->started_at) {
+                continue;
+            }
+            $carId = $this->jobUserCarId($order, $s->requests->first()) ?? 0;
+            $pendingByCar[$carId] ??= [
+                'shipment_id' => (int) $s->id,
+                'from' => $s->f_where_city,
+                'to' => $s->t_where_city,
+                'departure_date' => $s->departure_date?->toDateString(),
+            ];
+        }
+
+        $drivers = VehicleDriver::with('driver')
+            ->current()
+            ->where('owner_user_id', $user->id)
+            ->get()
+            ->keyBy('user_car_id');
+
         $blank = fn () => ['completed_jobs' => 0, 'total_km' => 0.0, 'active_jobs' => 0, 'pending_jobs' => 0, 'km_missing_jobs' => 0];
         $byCar = [];
         $totals = $blank();
@@ -533,7 +557,7 @@ class VehicleOwnerController extends Controller
             unset($bucket);
         }
 
-        $vehicles = $cars->map(function (UserCar $uc) use ($request, $byCar, $blank, $activeByCar) {
+        $vehicles = $cars->map(function (UserCar $uc) use ($request, $byCar, $blank, $activeByCar, $pendingByCar, $drivers) {
             $detailImage = $uc->carDetail?->image ?: $uc->car?->image;
 
             return [
@@ -546,6 +570,9 @@ class VehicleOwnerController extends Controller
                 'opened_image' => CatalogAssetUrl::openedVehicle($request, $detailImage),
                 'stats' => array_merge($blank(), $byCar[(int) $uc->id] ?? []),
                 'active_job' => $activeByCar[(int) $uc->id] ?? null,
+                'pending_job' => $pendingByCar[(int) $uc->id] ?? null,
+                // Aracın güncel şoförü (yoksa null: "Şoför Ata")
+                'driver' => VehicleDriverService::present($drivers->get((int) $uc->id)),
             ];
         })->values();
 
@@ -619,53 +646,153 @@ class VehicleOwnerController extends Controller
             return $this->error([], 'Araç bulunamadı.', [], 404);
         }
 
-        // Aynı telefonla başka bir hesap varsa (sürücü değilse ya da başka sahibin sürücüsüyse) kullanılamaz
-        $existing = User::where('phone', $phone)->first();
-        if ($existing && ! ((string) $existing->type === 'driver' && (int) $existing->parent_user_id === (int) $owner->id)) {
-            return $this->error([], 'Bu telefon numarası başka bir hesapta kayıtlı.', ['phone' => ['Bu telefon numarası başka bir hesapta kayıtlı.']], 422);
-        }
-
-        $name = trim(preg_replace('/\s+/', ' ', (string) $request->input('full_name')));
-        $parts = explode(' ', $name);
-        $last = count($parts) > 1 ? array_pop($parts) : '';
-        $first = implode(' ', $parts);
-        $password = (string) random_int(10000000, 99999999);
-
-        $driver = DB::transaction(function () use ($existing, $first, $last, $phone, $password, $owner, $order, $car) {
-            $driver = $existing ?? new User;
-            $driver->forceFill([
-                'first_name' => $first,
-                'last_name' => $last,
-                'phone' => $phone,
-                // E-posta zorunlu alan: sürücüye ait olmayan yer tutucu (giriş telefonla)
-                'email' => $existing?->email ?: 'surucu.'.$phone.'@surucu.tasibul.invalid',
-                'password' => $password,
-                'type' => 'driver',
-                'parent_user_id' => $owner->id,
-                'status' => \App\Enums\UserStatus::ACTIVE->value,
-                'phone_verify' => true,
-                'email_verify' => false,
-                'payment_confirm' => 1,
-            ])->save();
-
-            $order->update(['driver_user_id' => $driver->id, 'user_car_id' => $car->id]);
+        $service = app(VehicleDriverService::class);
+        $driver = DB::transaction(function () use ($service, $owner, $request, $phone, $order, $car) {
+            $driver = $service->upsertDriver($owner, (string) $request->input('full_name'), $phone);
+            if ($driver instanceof User) {
+                $order->update(['driver_user_id' => $driver->id, 'user_car_id' => $car->id]);
+            }
 
             return $driver;
         });
+        if (is_string($driver)) {
+            return $this->error([], $driver, ['phone' => [$driver]], 422);
+        }
 
         // İş başlatılmaz: sürücü uygulamaya girince önce "İşi Başlat" der (yük sahibine "yola çıktı" o an gider)
-
-        Log::info('driver.credentials', [
-            'shipment_id' => $order->shipment_id,
-            'owner_id' => $owner->id,
-            'driver_id' => $driver->id,
-            'phone' => $phone,
-            'password' => $password,
-        ]);
+        $service->notifyAssigned($driver, $car, $order);
+        $first = $driver->first_name;
+        $last = $driver->last_name;
 
         return $this->success([
             'driver' => ['id' => $driver->id, 'name' => trim($first.' '.$last), 'phone' => $phone],
         ], 'İş '.trim($first.' '.$last).' adlı sürücüye verildi.');
+    }
+
+    /**
+     * Genel Bakış > Şoför Ata: araca şoför atar (önceki şoför bırakılır). Aracın başlamamış işi şoföre verilir,
+     * şoföre SMS + push gider. Şoför ilk girişte telefonunu doğrulayıp şifresini oluşturur.
+     */
+    public function assignDriver(Request $request, int $userCarId, VehicleDriverService $service)
+    {
+        $owner = $request->user();
+        if ((string) $owner->type !== 'vehicle_owner') {
+            return $this->error([], 'Bu işlem yalnızca araç sahipleri içindir.', [], 403);
+        }
+
+        $car = UserCar::where('id', $userCarId)->where('user_id', $owner->id)->first();
+        if (! $car) {
+            return $this->error([], 'Araç bulunamadı.', [], 404);
+        }
+
+        // Kendini ata (self = true ya da kendi telefonu girildi): araç sahibi yalnızca bir aracın şoförü olabilir
+        $self = $request->boolean('self');
+        if (! $self) {
+            $validator = Validator::make($request->all(), [
+                'full_name' => 'required|string|min:3|max:120',
+                'phone' => 'required|string|max:20',
+            ], [
+                'full_name.required' => 'Ad soyad zorunludur.',
+                'full_name.min' => 'Ad soyad en az 3 karakter olmalıdır.',
+                'phone.required' => 'Telefon zorunludur.',
+            ]);
+            if ($validator->fails()) {
+                return $this->error([], $validator->errors()->first(), $validator->errors()->toArray(), 422);
+            }
+
+            $phone = VehicleDriverService::normalizePhone((string) $request->input('phone'));
+            if (! $phone) {
+                return $this->error([], 'Geçerli bir telefon numarası girin.', ['phone' => ['Geçerli bir telefon numarası girin.']], 422);
+            }
+            $self = $phone === VehicleDriverService::normalizePhone((string) $owner->phone);
+        }
+
+        if ($self) {
+            $result = $service->assignSelf($owner, $car);
+            if (is_string($result)) {
+                return $this->error([], $result, ['self' => [$result]], 422);
+            }
+
+            return $this->success([
+                'driver' => VehicleDriverService::present($result['assignment']),
+                'shipment_id' => null,
+            ], 'Kendinizi '.($car->plate ?: 'araca').' aracına şoför olarak atadınız.');
+        }
+
+        $result = $service->assign($owner, $car, (string) $request->input('full_name'), $phone);
+        if (is_string($result)) {
+            return $this->error([], $result, ['phone' => [$result]], 422);
+        }
+
+        $result['assignment']->setRelation('driver', $result['driver']);
+
+        return $this->success([
+            'driver' => VehicleDriverService::present($result['assignment']),
+            'shipment_id' => $result['order']?->shipment_id,
+        ], $result['driver']->full_name.' şoför olarak atandı; telefonuna bildirim gönderildi.');
+    }
+
+    /** Aracın şoförünü kaldırır: başlamamış işler araç sahibine döner */
+    public function releaseDriver(Request $request, int $userCarId, VehicleDriverService $service)
+    {
+        $owner = $request->user();
+        $car = UserCar::where('id', $userCarId)->where('user_id', $owner->id)->first();
+        if (! $car) {
+            return $this->error([], 'Araç bulunamadı.', [], 404);
+        }
+        if ($service->hasStartedJob($owner, $car)) {
+            return $this->error([], 'Araç yoldayken şoför kaldırılamaz.', [], 422);
+        }
+        $released = DB::transaction(fn () => $service->releaseCurrent($car));
+
+        return $this->success([], $released ? 'Şoför araçtan kaldırıldı.' : 'Aracın şoförü yok.');
+    }
+
+    /** Aracın şoför geçmişi (son 20 atama) */
+    public function driverHistory(Request $request, int $userCarId)
+    {
+        $owner = $request->user();
+        $car = UserCar::where('id', $userCarId)->where('user_id', $owner->id)->first();
+        if (! $car) {
+            return $this->error([], 'Araç bulunamadı.', [], 404);
+        }
+        $rows = VehicleDriver::with('driver')
+            ->where('user_car_id', $car->id)
+            ->latest('assigned_at')
+            ->limit(20)
+            ->get()
+            ->map(fn ($a) => array_merge(VehicleDriverService::present($a), [
+                'released_at' => $a->released_at?->toIso8601String(),
+            ]));
+
+        return $this->success(['drivers' => $rows]);
+    }
+
+    /** Şoför uygulaması > Hesabım: şoförün bilgisi, aracı ve araç sahibi */
+    public function driverMe(Request $request)
+    {
+        $user = $request->user();
+        if ((string) $user->type !== 'driver') {
+            return $this->error([], 'Bu sayfa yalnızca şoförler içindir.', [], 403);
+        }
+        $assignment = VehicleDriver::with('car.car')
+            ->current()
+            ->where('driver_user_id', $user->id)
+            ->latest('assigned_at')
+            ->first();
+        $owner = $user->parent_user_id ? User::find($user->parent_user_id) : null;
+
+        return $this->success([
+            'name' => $user->full_name,
+            'phone' => $user->phone,
+            'owner_name' => $owner?->full_name,
+            'owner_phone' => $owner?->phone,
+            'assigned_at' => $assignment?->assigned_at?->toIso8601String(),
+            'vehicle' => $assignment?->car ? [
+                'plate' => $assignment->car->plate,
+                'name' => $assignment->car->car?->name,
+            ] : null,
+        ]);
     }
 
     public function startJob(Request $request, int $shipmentId)
@@ -753,8 +880,12 @@ class VehicleOwnerController extends Controller
         }
 
         $order->update(['user_car_id' => $car->id]);
+        $driver = app(VehicleDriverService::class)->applyToOrder($order);
 
-        return $this->success(['selected_user_car_id' => $car->id], 'Araç seçildi.');
+        return $this->success([
+            'selected_user_car_id' => $car->id,
+            'driver' => $driver ? ['id' => $driver->id, 'name' => $driver->full_name] : null,
+        ], $driver ? 'Araç seçildi; iş aracın şoförü '.$driver->full_name.' adlı kişiye verildi.' : 'Araç seçildi.');
     }
 
     /** "250 kg", "1.500 kg", "2,5 ton" → kg; okunamazsa null */

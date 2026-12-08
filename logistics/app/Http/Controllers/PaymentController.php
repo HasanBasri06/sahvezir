@@ -69,7 +69,7 @@ class PaymentController extends Controller
                 return $this->error([], 'Bu araç paketinize dahil, ayrıca ödeme gerekmez.', [], 422);
             }
             $carId = (int) $car->id;
-            $amounts = SubscriptionService::withVat(SubscriptionService::VEHICLE_PRICE);
+            $amounts = SubscriptionService::vatBreakdown(SubscriptionService::VEHICLE_PRICE);
             $plan = [
                 'id' => 'vehicle',
                 'months' => 1,
@@ -556,13 +556,14 @@ class PaymentController extends Controller
             // Paketin kapsadığı araç sayısı (sonrakiler araç başı aylık)
             'included_vehicles' => $subscriptions->includedVehicles($user),
             'vehicles_total' => $vehiclesTotal,
-            'vehicle_price' => SubscriptionService::withVat(SubscriptionService::VEHICLE_PRICE),
+            'vehicle_billing' => SubscriptionService::vehicleBillingEnabled(),
+            'vehicle_price' => SubscriptionService::vehicleBillingEnabled() ? SubscriptionService::vatBreakdown(SubscriptionService::VEHICLE_PRICE) : null,
             // Paket + ek araçlar
             'total_price' => $packagePrice + $vehiclesTotal,
-            // KDV %20 (paket + ek araçların toplamı üzerinden) ve KDV dahil toplam
+            // Fiyatlar KDV dahil: KDV toplamın içinden ayrılır, KDV dahil toplam = paket + ek araçlar
             'vat_rate' => self::VAT_RATE,
-            'vat_amount' => round(($packagePrice + $vehiclesTotal) * self::VAT_RATE / 100, 2),
-            'total_with_vat' => round(($packagePrice + $vehiclesTotal) * (1 + self::VAT_RATE / 100), 2),
+            'vat_amount' => SubscriptionService::vatBreakdown($packagePrice + $vehiclesTotal)['vat'],
+            'total_with_vat' => round($packagePrice + $vehiclesTotal, 2),
             // Otomatik talimat: aktif paketin tercihi; kayıtlı kart var mı
             'auto_renew' => $current ? (bool) $current->auto_renew : false,
             'has_saved_card' => (string) ($user->paytr_utoken ?? '') !== '',
@@ -583,7 +584,9 @@ class PaymentController extends Controller
 
         return $this->success([
             'packages' => $catalog->forAccountType($type),
-            'extra_vehicle_price' => (float) config('pricing.extra_vehicle_price', 299),
+            // Ek araç ücreti kapalıysa 0 (istemciler fiyat göstermez)
+            'vehicle_billing' => SubscriptionService::vehicleBillingEnabled(),
+            'extra_vehicle_price' => SubscriptionService::vehicleBillingEnabled() ? (float) config('pricing.extra_vehicle_price', 350) : 0,
             'vat_rate' => (int) config('pricing.vat_rate', 20),
         ]);
     }
@@ -625,7 +628,7 @@ class PaymentController extends Controller
             return $this->success(['status' => 'included'], 'Bu araç paketinize dahil.');
         }
 
-        $amounts = SubscriptionService::withVat(SubscriptionService::VEHICLE_PRICE);
+        $amounts = SubscriptionService::vatBreakdown(SubscriptionService::VEHICLE_PRICE);
         $existing = $subscriptions->vehicleSubscription((int) $car->id);
         if ($existing && Carbon::parse($existing->ends_at)->isFuture()) {
             return $this->success(['status' => 'paid', 'ends_at' => Carbon::parse($existing->ends_at)->toIso8601String()], 'Bu aracın ödemesi yapılmış.');
@@ -668,7 +671,7 @@ class PaymentController extends Controller
         return $this->error(['needs_card' => true, 'amount' => $amounts], $result['message'] ?: 'Ödeme alınamadı.', [], 422);
     }
 
-    /** Abonelik toplamına eklenen KDV oranı (%) */
+    /** KDV oranı (%); fiyatlar KDV dahil */
     public const VAT_RATE = 20;
 
     private static function subscriptionSourceLabel(?string $source): string

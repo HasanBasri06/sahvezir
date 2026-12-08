@@ -94,7 +94,8 @@ class CarController extends Controller
             // 'no' iken ikinci araç için Çoklu Araç Yönetim moduna geçilmeli
             'is_multi_cargo_owner' => (string) ($user->is_multi_cargo_owner ?: 'no'),
             'can_add_car' => \App\Http\Controllers\AuthController::canAddAnotherCar($user),
-            'price_per_vehicle' => \App\Http\Controllers\AuthController::MULTI_VEHICLE_PRICE,
+            // Ek araç ücreti kapalıysa 0
+            'price_per_vehicle' => \App\Services\SubscriptionService::vehicleBillingEnabled() ? \App\Http\Controllers\AuthController::MULTI_VEHICLE_PRICE : 0,
         ]);
     }
 

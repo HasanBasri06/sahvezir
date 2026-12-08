@@ -1670,7 +1670,10 @@ class ShipmentController extends Controller
                 'user_car_id' => $req->user_car_id,
             ]
         );
-        app(JobStartService::class)->autoStartIfOnTheRoad($order);
+        // Aracın şoförü varsa iş ona verilir (şoför "İşi Başlat" der); yoksa araç sahibi yoldaysa iş başlar
+        if (! app(\App\Services\VehicleDriverService::class)->applyToOrder($order)) {
+            app(JobStartService::class)->autoStartIfOnTheRoad($order);
+        }
 
         $vehicleName = trim((string) $vehicleOwner->full_name) ?: 'Taşıyıcı';
 
